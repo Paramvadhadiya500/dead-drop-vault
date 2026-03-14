@@ -1,65 +1,337 @@
-import Image from "next/image";
+"use client";
 
+import { useState, useEffect } from "react";
+import { SessionProvider, useSession, signIn, signOut } from "next-auth/react";
+
+const saveUrl = process.env.NEXT_PUBLIC_API_SAVE_URL;
+const readUrl = process.env.NEXT_PUBLIC_API_READ_URL;
+const dashboardUrl = process.env.NEXT_PUBLIC_API_DASHBOARD_URL;
+
+// --- CRYPTOGRAPHY HELPERS ---
+function bufferToBase64(buf) {
+  const binstr = Array.prototype.map.call(buf, ch => String.fromCharCode(ch)).join('');
+  return btoa(binstr);
+}
+function base64ToBuffer(base64) {
+  const binstr = atob(base64);
+  const buf = new Uint8Array(binstr.length);
+  Array.prototype.forEach.call(binstr, (ch, i) => { buf[i] = ch.charCodeAt(0); });
+  return buf;
+}
+async function deriveKey(password, salt) {
+  const enc = new TextEncoder();
+  const keyMaterial = await window.crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+  return await window.crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: salt, iterations: 100000, hash: "SHA-256" },
+    keyMaterial, { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]
+  );
+}
+
+// Wrap the main app in the SessionProvider for Authentication
 export default function Home() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex min-h-screen w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.js file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <SessionProvider>
+      <DeadDropApp />
+    </SessionProvider>
+  );
+}
+
+function DeadDropApp() {
+  const { data: session } = useSession(); // Gets the logged-in GitHub user
+
+  const [view, setView] = useState("create"); 
+  const [dbId, setDbId] = useState(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [statusMsg, setStatusMsg] = useState("");
+  const [isError, setIsError] = useState(false);
+
+  // Form States
+  const [text, setText] = useState("");
+  const [file, setFile] = useState(null);
+  const [password, setPassword] = useState("");
+  const [expireSeconds, setExpireSeconds] = useState("86400");
+  const [wantsAlert, setWantsAlert] = useState(false);
+  const [shareLink, setShareLink] = useState("");
+  const [decryptedText, setDecryptedText] = useState("");
+  const [downloadInfo, setDownloadInfo] = useState(null);
+  
+  // Dashboard State
+  const [logs, setLogs] = useState([]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("id");
+    if (id) {
+      setDbId(id);
+      setView("read");
+    }
+  }, []);
+
+  const handleStatus = (msg, error = false) => {
+    setStatusMsg(msg);
+    setIsError(error);
+  };
+
+  const fetchDashboard = async () => {
+    if (!session) return;
+    setIsLoading(true);
+    handleStatus("Fetching your secure logs...");
+    try {
+      const res = await fetch(dashboardUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userEmail: session.user.email })
+      });
+      if (!res.ok) throw new Error("Could not fetch dashboard.");
+      const data = await res.json();
+      setLogs(data.logs || []);
+      setView("dashboard");
+      setStatusMsg("");
+    } catch (e) {
+      handleStatus(e.message, true);
+    }
+    setIsLoading(false);
+  };
+
+  const handleCreate = async () => {
+    if (!text && !file) return handleStatus("Please enter text or select a file.", true);
+    if (!password) return handleStatus("Password is required!", true);
+    if (file && file.size > 10 * 1024 * 1024) return handleStatus("File max 10MB.", true);
+
+    setIsLoading(true);
+    handleStatus("Deriving Encryption Key...");
+
+    try {
+      const salt = window.crypto.getRandomValues(new Uint8Array(16));
+      const iv = window.crypto.getRandomValues(new Uint8Array(12));
+      const key = await deriveKey(password, salt);
+      const enc = new TextEncoder();
+
+      const metadata = JSON.stringify({ text, fileName: file ? file.name : null, fileType: file ? file.type : null });
+      const encryptedMeta = await window.crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, enc.encode(metadata));
+      
+      const combinedMeta = new Uint8Array(salt.length + iv.length + encryptedMeta.byteLength);
+      combinedMeta.set(salt, 0); combinedMeta.set(iv, salt.length); combinedMeta.set(new Uint8Array(encryptedMeta), salt.length + iv.length);
+      const finalMetaBlob = bufferToBase64(combinedMeta);
+
+      handleStatus("Uploading encrypted payload to AWS...");
+      
+      // NEW: Send the user's email if they are logged in!
+      const userEmail = session ? session.user.email : "anonymous";
+
+      const response = await fetch(saveUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: finalMetaBlob, hasFile: !!file, sendAlert: wantsAlert, expireSeconds, userEmail })
+      });
+
+      if (response.status === 429) throw new Error("Rate limit exceeded.");
+      if (!response.ok) throw new Error("AWS Server Error");
+      const result = await response.json();
+
+      if (file && result.uploadUrl) {
+        handleStatus("Encrypting & Uploading file to S3 Vault...");
+        const fileBuffer = await file.arrayBuffer();
+        const encryptedFileBuffer = await window.crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, fileBuffer);
+        
+        const s3Response = await fetch(result.uploadUrl, {
+          method: 'PUT',
+          body: encryptedFileBuffer,
+          headers: { "Content-Type": "application/octet-stream" }
+        });
+        if (!s3Response.ok) throw new Error("Failed to upload file to S3.");
+      }
+
+      const baseUrl = window.location.href.split('?')[0].split('#')[0];
+      setShareLink(`${baseUrl}?id=${result.id}`);
+      setView("share");
+      setIsLoading(false);
+
+    } catch (error) {
+      handleStatus(error.message, true);
+      setIsLoading(false);
+    }
+  };
+
+  const handleRead = async () => {
+    if (!password) return handleStatus("Password is required!", true);
+    setIsLoading(true);
+    handleStatus("Fetching Metadata & S3 Pass from AWS...");
+
+    try {
+      const response = await fetch(readUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: dbId })
+      });
+
+      if (response.status === 404) throw new Error("Secret not found or expired.");
+      if (!response.ok) throw new Error("AWS Server Error");
+      const result = await response.json();
+
+      handleStatus("Decrypting Metadata...");
+      const combined = base64ToBuffer(result.secretData);
+      const salt = combined.slice(0, 16);
+      const iv = combined.slice(16, 28);
+      const encryptedMeta = combined.slice(28);
+
+      const key = await deriveKey(password, salt);
+      const decryptedMetaBuffer = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, encryptedMeta);
+      
+      const dec = new TextDecoder();
+      const metadata = JSON.parse(dec.decode(decryptedMetaBuffer));
+
+      setDecryptedText(metadata.text || "No text message provided.");
+
+      if (result.downloadUrl && metadata.fileName) {
+        handleStatus("Downloading encrypted file from S3...");
+        const fileRes = await fetch(result.downloadUrl);
+        if (!fileRes.ok) throw new Error("Could not download file from S3.");
+        const encryptedFileBuffer = await fileRes.arrayBuffer();
+
+        handleStatus("Decrypting file locally...");
+        const decryptedFileBuffer = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, encryptedFileBuffer);
+        
+        const blob = new Blob([decryptedFileBuffer], { type: metadata.fileType || "application/octet-stream" });
+        setDownloadInfo({ url: URL.createObjectURL(blob), name: metadata.fileName });
+      }
+
+      setView("decrypted");
+      setIsLoading(false);
+
+    } catch (error) {
+      handleStatus("Wrong Password, Rate Limited, or Destroyed.", true);
+      setIsLoading(false);
+    }
+  };
+
+  return (
+    <main className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4 font-mono text-slate-200">
+      <div className="bg-slate-900 p-8 rounded-lg shadow-2xl w-full max-w-2xl border border-slate-800 glow">
+        
+        {/* HEADER & AUTHENTICATION */}
+        <div className="flex justify-between items-start mb-8 border-b border-slate-800 pb-4">
+          <div>
+            <h1 className="text-3xl font-bold text-emerald-500 mb-1">🛡️ Dead Drop Pro</h1>
+            <p className="text-slate-500 text-sm">SaaS Edition • E2E Encrypted</p>
+          </div>
+          <div className="text-right">
+            {session ? (
+              <div>
+                <p className="text-emerald-400 text-xs mb-2">Logged in as {session.user.name}</p>
+                <div className="space-x-2">
+                  <button onClick={() => { setView("create"); setStatusMsg(""); }} className="bg-slate-800 hover:bg-slate-700 text-white py-1 px-3 rounded text-xs border border-slate-700">New</button>
+                  <button onClick={fetchDashboard} className="bg-emerald-800 hover:bg-emerald-700 text-white py-1 px-3 rounded text-xs border border-emerald-700">Dashboard</button>
+                  <button onClick={() => signOut()} className="text-rose-400 hover:text-rose-300 text-xs ml-2">Sign Out</button>
+                </div>
+              </div>
+            ) : (
+              <button onClick={() => signIn("github")} className="bg-slate-800 hover:bg-slate-700 text-white py-2 px-4 rounded text-sm border border-slate-700 transition-colors">
+                Sign In with GitHub
+              </button>
+            )}
+          </div>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
-    </div>
+
+        {/* --- VIEW: CREATE --- */}
+        {view === "create" && (
+          <div className="space-y-4">
+            {!session && <p className="text-xs text-amber-500 text-center mb-4">You are creating an Anonymous Secret. Sign in to track links.</p>}
+            
+            <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Secret Message..." className="w-full h-20 bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" />
+            <input type="file" onChange={(e) => setFile(e.target.files[0])} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-slate-400 focus:outline-none" />
+            
+            <div className="grid grid-cols-2 gap-4">
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" placeholder="Unlock Password" />
+              <select value={expireSeconds} onChange={(e) => setExpireSeconds(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500">
+                <option value="3600">1 Hour</option>
+                <option value="86400">24 Hours</option>
+              </select>
+            </div>
+
+            <div className="flex items-center pt-2">
+              <input type="checkbox" id="audit" checked={wantsAlert} onChange={(e) => setWantsAlert(e.target.checked)} className="w-4 h-4 text-emerald-600 bg-slate-950 border-slate-700 rounded" />
+              <label htmlFor="audit" className="ml-2 text-sm text-emerald-400">Send Audit Alert upon destruction</label>
+            </div>
+
+            <button onClick={handleCreate} disabled={isLoading} className="w-full mt-4 bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-700 text-white font-bold py-3 px-4 rounded transition-colors">
+              {isLoading ? "Encrypting..." : "Lock & Upload"}
+            </button>
+            {statusMsg && <p className={`text-sm mt-3 text-center ${isError ? 'text-rose-500' : 'text-emerald-400'}`}>{statusMsg}</p>}
+          </div>
+        )}
+
+        {/* --- VIEW: DASHBOARD --- */}
+        {view === "dashboard" && (
+          <div>
+            <h2 className="text-xl text-emerald-500 mb-4">📊 Your Tracking Dashboard</h2>
+            {isLoading ? <p className="text-slate-400 text-center">Loading logs...</p> : logs.length === 0 ? (
+              <p className="text-slate-400 text-center py-8">No tracked secrets found.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm text-slate-300">
+                  <thead>
+                    <tr className="border-b border-slate-700 text-emerald-400">
+                      <th className="pb-2 font-normal">Link ID</th>
+                      <th className="pb-2 font-normal">Status</th>
+                      <th className="pb-2 font-normal">Created</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {logs.map(log => (
+                      <tr key={log.secretId} className="border-b border-slate-800 hover:bg-slate-800/50">
+                        <td className="py-3 text-xs text-slate-400 truncate max-w-[120px]" title={log.secretId}>{log.secretId}</td>
+                        <td className="py-3">{log.status}</td>
+                        <td className="py-3 text-xs">{new Date(log.createdAt).toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {statusMsg && <p className={`text-sm mt-3 text-center ${isError ? 'text-rose-500' : 'text-emerald-400'}`}>{statusMsg}</p>}
+          </div>
+        )}
+
+        {/* --- VIEW: SHARE --- */}
+        {view === "share" && (
+          <div className="text-center space-y-6 mt-6">
+            <h2 className="text-xl text-emerald-500">✅ Link Generated!</h2>
+            <div className="bg-slate-950 p-3 rounded border border-emerald-900 break-all text-emerald-300 text-sm">{shareLink}</div>
+            <p className="text-sm text-slate-400">Share password separately.</p>
+            <div className="space-x-4">
+              <button onClick={() => { navigator.clipboard.writeText(shareLink); alert("Copied!"); }} className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded">Copy Link</button>
+              <button onClick={() => { setView("create"); setStatusMsg(""); }} className="bg-slate-800 border border-slate-700 hover:bg-slate-700 text-white py-2 px-4 rounded">Back to Home</button>
+            </div>
+          </div>
+        )}
+
+        {/* --- VIEW: READ --- */}
+        {view === "read" && (
+          <div className="text-center space-y-4">
+            <h2 className="text-xl text-rose-500">🚨 Payload Found</h2>
+            <p className="text-sm text-slate-400">Enter password to permanently destroy the record.</p>
+            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-slate-950 border border-rose-900 rounded p-3 text-center focus:outline-none" placeholder="Password" />
+            <button onClick={handleRead} disabled={isLoading} className="w-full bg-rose-700 hover:bg-rose-600 disabled:bg-slate-700 text-white font-bold py-3 px-4 rounded">{isLoading ? "Decrypting..." : "Decrypt & Destroy 🔥"}</button>
+            {statusMsg && <p className={`text-sm mt-3 text-center ${isError ? 'text-rose-500' : 'text-emerald-400'}`}>{statusMsg}</p>}
+          </div>
+        )}
+
+        {/* --- VIEW: DECRYPTED RESULT --- */}
+        {view === "decrypted" && (
+          <div className="space-y-4">
+            <label className="block text-sm text-emerald-400">Decrypted Message:</label>
+            <textarea value={decryptedText} readOnly className="w-full h-20 bg-slate-950 border border-emerald-700 rounded p-3" />
+            {downloadInfo && (
+              <div className="text-center bg-slate-800 p-4 rounded border border-emerald-700">
+                <a href={downloadInfo.url} download={downloadInfo.name} className="inline-block bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 px-4 rounded">Download File</a>
+              </div>
+            )}
+            <p className="text-xs text-slate-500 mt-4 text-center">Wiped from AWS securely.</p>
+          </div>
+        )}
+
+      </div>
+    </main>
   );
 }
