@@ -6,6 +6,7 @@ import { SessionProvider, useSession, signIn, signOut } from "next-auth/react";
 const saveUrl = process.env.NEXT_PUBLIC_API_SAVE_URL;
 const readUrl = process.env.NEXT_PUBLIC_API_READ_URL;
 const dashboardUrl = process.env.NEXT_PUBLIC_API_DASHBOARD_URL;
+const apiKeyUrl = process.env.NEXT_PUBLIC_API_KEY_URL;
 
 // --- CRYPTOGRAPHY HELPERS ---
 function bufferToBase64(buf) {
@@ -27,7 +28,6 @@ async function deriveKey(password, salt) {
   );
 }
 
-// Wrap the main app in the SessionProvider for Authentication
 export default function Home() {
   return (
     <SessionProvider>
@@ -37,7 +37,7 @@ export default function Home() {
 }
 
 function DeadDropApp() {
-  const { data: session } = useSession(); // Gets the logged-in GitHub user
+  const { data: session } = useSession();
 
   const [view, setView] = useState("create"); 
   const [dbId, setDbId] = useState(null);
@@ -51,12 +51,18 @@ function DeadDropApp() {
   const [password, setPassword] = useState("");
   const [expireSeconds, setExpireSeconds] = useState("86400");
   const [wantsAlert, setWantsAlert] = useState(false);
+  const [maxViews, setMaxViews] = useState("1"); // NEW: Group Chat limits
+  
+  // Result States
   const [shareLink, setShareLink] = useState("");
   const [decryptedText, setDecryptedText] = useState("");
   const [downloadInfo, setDownloadInfo] = useState(null);
+  const [readMessage, setReadMessage] = useState(""); // NEW: Stores the AWS atomic view count message
   
-  // Dashboard State
+  // Dashboard & API Key States
   const [logs, setLogs] = useState([]);
+  const [apiKey, setApiKey] = useState(null);
+  const [isGeneratingKey, setIsGeneratingKey] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -70,6 +76,30 @@ function DeadDropApp() {
   const handleStatus = (msg, error = false) => {
     setStatusMsg(msg);
     setIsError(error);
+  };
+
+  const handleGenerateApiKey = async () => {
+    if (!session) return;
+    setIsGeneratingKey(true);
+    handleStatus("Generating secure Developer API Key...");
+    
+    try {
+      const response = await fetch(apiKeyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userEmail: session.user.email })
+      });
+
+      if (!response.ok) throw new Error("Could not generate API Key.");
+      const data = await response.json();
+      
+      setApiKey(data.apiKey);
+      handleStatus("API Key generated successfully!");
+    } catch (error) {
+      handleStatus(error.message, true);
+    }
+    
+    setIsGeneratingKey(false);
   };
 
   const fetchDashboard = async () => {
@@ -115,14 +145,13 @@ function DeadDropApp() {
       const finalMetaBlob = bufferToBase64(combinedMeta);
 
       handleStatus("Uploading encrypted payload to AWS...");
-      
-      // NEW: Send the user's email if they are logged in!
       const userEmail = session ? session.user.email : "anonymous";
 
       const response = await fetch(saveUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ secret: finalMetaBlob, hasFile: !!file, sendAlert: wantsAlert, expireSeconds, userEmail })
+        // NEW: Sending maxViews to the AWS Lambda
+        body: JSON.stringify({ secret: finalMetaBlob, hasFile: !!file, sendAlert: wantsAlert, expireSeconds, userEmail, maxViews: parseInt(maxViews) })
       });
 
       if (response.status === 429) throw new Error("Rate limit exceeded.");
@@ -166,8 +195,11 @@ function DeadDropApp() {
       });
 
       if (response.status === 404) throw new Error("Secret not found or expired.");
+      if (response.status === 409) throw new Error("Conflict: Someone else is viewing this at the exact same time.");
       if (!response.ok) throw new Error("AWS Server Error");
+      
       const result = await response.json();
+      setReadMessage(result.message); // NEW: Saves the atomic view count message from AWS
 
       handleStatus("Decrypting Metadata...");
       const combined = base64ToBuffer(result.secretData);
@@ -200,7 +232,7 @@ function DeadDropApp() {
       setIsLoading(false);
 
     } catch (error) {
-      handleStatus("Wrong Password, Rate Limited, or Destroyed.", true);
+      handleStatus(error.message || "Wrong Password, Rate Limited, or Destroyed.", true);
       setIsLoading(false);
     }
   };
@@ -241,12 +273,34 @@ function DeadDropApp() {
             <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Secret Message..." className="w-full h-20 bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" />
             <input type="file" onChange={(e) => setFile(e.target.files[0])} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-slate-400 focus:outline-none" />
             
-            <div className="grid grid-cols-2 gap-4">
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" placeholder="Unlock Password" />
-              <select value={expireSeconds} onChange={(e) => setExpireSeconds(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500">
-                <option value="3600">1 Hour</option>
-                <option value="86400">24 Hours</option>
-              </select>
+            {/* NEW: 3-Column Grid for Max Views */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block mb-2 text-sm text-emerald-400">Unlock Password:</label>
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" placeholder="Required" />
+              </div>
+              <div>
+                <label className="block mb-2 text-sm text-emerald-400">Self-Destruct Timer:</label>
+                <select value={expireSeconds} onChange={(e) => setExpireSeconds(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500">
+                  <option value="3600">1 Hour</option>
+                  <option value="86400">24 Hours</option>
+                </select>
+              </div>
+              <div>
+                <label className="block mb-2 text-sm text-emerald-400">Burn After:</label>
+               <div>
+                <label className="block mb-2 text-sm text-emerald-400">Burn After (Views):</label>
+                <input 
+                  type="number" 
+                  min="-1"
+                  value={maxViews} 
+                  onChange={(e) => setMaxViews(e.target.value)} 
+                  className="w-full bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" 
+                  placeholder="e.g. 3 (-1 for Unlimited)"
+                />
+                <p className="text-xs text-slate-500 mt-1">Type -1 for unlimited views.</p>
+              </div>
+              </div>
             </div>
 
             <div className="flex items-center pt-2">
@@ -265,10 +319,27 @@ function DeadDropApp() {
         {view === "dashboard" && (
           <div>
             <h2 className="text-xl text-emerald-500 mb-4">📊 Your Tracking Dashboard</h2>
-            {isLoading ? <p className="text-slate-400 text-center">Loading logs...</p> : logs.length === 0 ? (
-              <p className="text-slate-400 text-center py-8">No tracked secrets found.</p>
+            
+            <div className="mb-8 p-4 bg-slate-950 border border-emerald-900 rounded">
+              <h3 className="text-emerald-400 font-bold mb-2">🔑 Developer API Key</h3>
+              <p className="text-xs text-slate-400 mb-4">Use this key to interact with the Dead Drop API via the CLI. Keep it secret.</p>
+              
+              {apiKey ? (
+                <div className="flex items-center space-x-2">
+                  <code className="bg-slate-900 border border-slate-800 p-2 rounded text-emerald-300 text-sm flex-1 overflow-x-auto">{apiKey}</code>
+                  <button onClick={() => { navigator.clipboard.writeText(apiKey); alert("Copied!"); }} className="bg-slate-700 hover:bg-slate-600 text-white text-xs py-2 px-3 rounded">Copy</button>
+                </div>
+              ) : (
+                <button onClick={handleGenerateApiKey} disabled={isGeneratingKey} className="bg-emerald-800 hover:bg-emerald-700 text-white text-xs py-2 px-4 rounded transition-colors">
+                  {isGeneratingKey ? "Generating..." : "Generate New API Key"}
+                </button>
+              )}
+            </div>
+
+            {isLoading && !isGeneratingKey ? <p className="text-slate-400 text-center">Loading logs...</p> : logs.length === 0 ? (
+              <p className="text-slate-400 text-center py-8 border-t border-slate-800">No tracked secrets found.</p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto border-t border-slate-800 pt-4">
                 <table className="w-full text-left text-sm text-slate-300">
                   <thead>
                     <tr className="border-b border-slate-700 text-emerald-400">
@@ -310,9 +381,9 @@ function DeadDropApp() {
         {view === "read" && (
           <div className="text-center space-y-4">
             <h2 className="text-xl text-rose-500">🚨 Payload Found</h2>
-            <p className="text-sm text-slate-400">Enter password to permanently destroy the record.</p>
+            <p className="text-sm text-slate-400">Enter password to decrypt the record.</p>
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-slate-950 border border-rose-900 rounded p-3 text-center focus:outline-none" placeholder="Password" />
-            <button onClick={handleRead} disabled={isLoading} className="w-full bg-rose-700 hover:bg-rose-600 disabled:bg-slate-700 text-white font-bold py-3 px-4 rounded">{isLoading ? "Decrypting..." : "Decrypt & Destroy 🔥"}</button>
+            <button onClick={handleRead} disabled={isLoading} className="w-full bg-rose-700 hover:bg-rose-600 disabled:bg-slate-700 text-white font-bold py-3 px-4 rounded">{isLoading ? "Decrypting..." : "Decrypt Record"}</button>
             {statusMsg && <p className={`text-sm mt-3 text-center ${isError ? 'text-rose-500' : 'text-emerald-400'}`}>{statusMsg}</p>}
           </div>
         )}
@@ -327,7 +398,11 @@ function DeadDropApp() {
                 <a href={downloadInfo.url} download={downloadInfo.name} className="inline-block bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 px-4 rounded">Download File</a>
               </div>
             )}
-            <p className="text-xs text-slate-500 mt-4 text-center">Wiped from AWS securely.</p>
+            
+            {/* NEW: Displays dynamic status from AWS (e.g. "4 views remaining" or "Permanently destroyed") */}
+            <p className="text-sm text-amber-500 mt-4 text-center font-bold">
+              {readMessage || "Data securely processed by AWS."}
+            </p>
           </div>
         )}
 
