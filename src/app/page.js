@@ -3,8 +3,12 @@
 import { useState, useEffect } from "react";
 import { SessionProvider, useSession, signIn, signOut } from "next-auth/react";
 
-const saveUrl = process.env.NEXT_PUBLIC_API_SAVE_URL;
-const readUrl = process.env.NEXT_PUBLIC_API_READ_URL;
+// The new Beast-Mode endpoints you deployed via Serverless
+const initiateUrl = "https://6edn5dy5o0.execute-api.ap-south-1.amazonaws.com/v2/initiate";
+const completeUrl = "https://6edn5dy5o0.execute-api.ap-south-1.amazonaws.com/v2/complete";
+// The standard v2 read endpoint
+const readUrl = "https://6edn5dy5o0.execute-api.ap-south-1.amazonaws.com/v2/read";
+
 const dashboardUrl = process.env.NEXT_PUBLIC_API_DASHBOARD_URL;
 const apiKeyUrl = process.env.NEXT_PUBLIC_API_KEY_URL;
 
@@ -51,13 +55,13 @@ function DeadDropApp() {
   const [password, setPassword] = useState("");
   const [expireSeconds, setExpireSeconds] = useState("86400");
   const [wantsAlert, setWantsAlert] = useState(false);
-  const [maxViews, setMaxViews] = useState("1"); // NEW: Group Chat limits
+  const [maxViews, setMaxViews] = useState("1"); 
   
   // Result States
   const [shareLink, setShareLink] = useState("");
   const [decryptedText, setDecryptedText] = useState("");
   const [downloadInfo, setDownloadInfo] = useState(null);
-  const [readMessage, setReadMessage] = useState(""); // NEW: Stores the AWS atomic view count message
+  const [readMessage, setReadMessage] = useState("");
   
   // Dashboard & API Key States
   const [logs, setLogs] = useState([]);
@@ -126,7 +130,6 @@ function DeadDropApp() {
   const handleCreate = async () => {
     if (!text && !file) return handleStatus("Please enter text or select a file.", true);
     if (!password) return handleStatus("Password is required!", true);
-    if (file && file.size > 10 * 1024 * 1024) return handleStatus("File max 10MB.", true);
 
     setIsLoading(true);
     handleStatus("Deriving Encryption Key...");
@@ -144,35 +147,97 @@ function DeadDropApp() {
       combinedMeta.set(salt, 0); combinedMeta.set(iv, salt.length); combinedMeta.set(new Uint8Array(encryptedMeta), salt.length + iv.length);
       const finalMetaBlob = bufferToBase64(combinedMeta);
 
-      handleStatus("Uploading encrypted payload to AWS...");
-      const userEmail = session ? session.user.email : "anonymous";
+      const CHUNK_SIZE = 15 * 1024 * 1024; // 5MB chunks
 
-      const response = await fetch(saveUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // NEW: Sending maxViews to the AWS Lambda
-        body: JSON.stringify({ secret: finalMetaBlob, hasFile: !!file, sendAlert: wantsAlert, expireSeconds, userEmail, maxViews: parseInt(maxViews) })
-      });
-
-      if (response.status === 429) throw new Error("Rate limit exceeded.");
-      if (!response.ok) throw new Error("AWS Server Error");
-      const result = await response.json();
-
-      if (file && result.uploadUrl) {
-        handleStatus("Encrypting & Uploading file to S3 Vault...");
+      if (file) {
+        handleStatus("Encrypting file in browser memory...");
         const fileBuffer = await file.arrayBuffer();
         const encryptedFileBuffer = await window.crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, fileBuffer);
-        
-        const s3Response = await fetch(result.uploadUrl, {
-          method: 'PUT',
-          body: encryptedFileBuffer,
-          headers: { "Content-Type": "application/octet-stream" }
+
+        const totalParts = Math.ceil(encryptedFileBuffer.byteLength / CHUNK_SIZE);
+        handleStatus(`Initiating Multipart Upload for ${totalParts} chunks...`);
+
+        // Phase 1: Get Pre-Signed URLs for all chunks
+        const initRes = await fetch(initiateUrl, { 
+            method: 'POST', 
+            headers: { 'Content-Type': 'application/json' }, // 👈 FIXED!
+            body: JSON.stringify({ parts: totalParts }) 
         });
-        if (!s3Response.ok) throw new Error("Failed to upload file to S3.");
+        
+        if (!initRes.ok) {
+            const errData = await initRes.json().catch(() => ({}));
+            throw new Error(`AWS Initiate Error: ${errData.error || initRes.statusText}`);
+        }
+        
+        const { secretId, uploadId, presignedUrls } = await initRes.json();
+
+        handleStatus("Uploading chunks in parallel to AWS S3...");
+        const uploadPromises = [];
+
+        // Phase 2: Slice the encrypted file and upload chunks simultaneously
+        for (let i = 0; i < totalParts; i++) {
+            const start = i * CHUNK_SIZE;
+            const end = Math.min(start + CHUNK_SIZE, encryptedFileBuffer.byteLength);
+            const chunk = encryptedFileBuffer.slice(start, end);
+            
+            const uploadPromise = fetch(presignedUrls[i], { method: 'PUT', body: chunk })
+                .then(res => {
+                    const etag = res.headers.get("ETag");
+                    if (!etag) throw new Error("CORS error: AWS did not return ETag receipt.");
+                    return { PartNumber: i + 1, ETag: etag.replace(/"/g, "") };
+                });
+            uploadPromises.push(uploadPromise);
+        }
+        
+        const etags = await Promise.all(uploadPromises);
+
+        // Phase 3: Tell AWS to stitch it together
+        handleStatus("Stitching file in S3 & saving to Database...");
+        const completeRes = await fetch(completeUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }, // 👈 FIXED!
+            body: JSON.stringify({ 
+                secretId, 
+                uploadId, 
+                etags, 
+                secretData: finalMetaBlob, 
+                hasFile: true, 
+                maxViews: parseInt(maxViews), 
+                expireSeconds 
+            })
+        });
+        
+        if (!completeRes.ok) {
+            const errData = await completeRes.json().catch(() => ({}));
+            throw new Error(`AWS Complete Error: ${errData.error || completeRes.statusText}`);
+        }
+        
+        const result = await completeRes.json();
+        setShareLink(`${window.location.href.split('?')[0].split('#')[0]}?id=${result.id}`);
+
+      } else {
+        // Text-only logic
+        handleStatus("Uploading encrypted payload to AWS...");
+        const completeRes = await fetch(completeUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }, // 👈 FIXED!
+            body: JSON.stringify({ 
+                secretData: finalMetaBlob, 
+                hasFile: false, 
+                maxViews: parseInt(maxViews), 
+                expireSeconds 
+            })
+        });
+        
+        if (!completeRes.ok) {
+            const errData = await completeRes.json().catch(() => ({}));
+            throw new Error(`AWS Save Error: ${errData.error || completeRes.statusText}`);
+        }
+        
+        const result = await completeRes.json();
+        setShareLink(`${window.location.href.split('?')[0].split('#')[0]}?id=${result.id}`);
       }
 
-      const baseUrl = window.location.href.split('?')[0].split('#')[0];
-      setShareLink(`${baseUrl}?id=${result.id}`);
       setView("share");
       setIsLoading(false);
 
@@ -199,7 +264,7 @@ function DeadDropApp() {
       if (!response.ok) throw new Error("AWS Server Error");
       
       const result = await response.json();
-      setReadMessage(result.message); // NEW: Saves the atomic view count message from AWS
+      setReadMessage(result.message); 
 
       handleStatus("Decrypting Metadata...");
       const combined = base64ToBuffer(result.secretData);
@@ -273,7 +338,6 @@ function DeadDropApp() {
             <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Secret Message..." className="w-full h-20 bg-slate-950 border border-slate-700 rounded p-3 focus:outline-none focus:border-emerald-500" />
             <input type="file" onChange={(e) => setFile(e.target.files[0])} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-slate-400 focus:outline-none" />
             
-            {/* NEW: 3-Column Grid for Max Views */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
                 <label className="block mb-2 text-sm text-emerald-400">Unlock Password:</label>
@@ -287,8 +351,6 @@ function DeadDropApp() {
                 </select>
               </div>
               <div>
-                <label className="block mb-2 text-sm text-emerald-400">Burn After:</label>
-               <div>
                 <label className="block mb-2 text-sm text-emerald-400">Burn After (Views):</label>
                 <input 
                   type="number" 
@@ -299,7 +361,6 @@ function DeadDropApp() {
                   placeholder="e.g. 3 (-1 for Unlimited)"
                 />
                 <p className="text-xs text-slate-500 mt-1">Type -1 for unlimited views.</p>
-              </div>
               </div>
             </div>
 
@@ -399,7 +460,6 @@ function DeadDropApp() {
               </div>
             )}
             
-            {/* NEW: Displays dynamic status from AWS (e.g. "4 views remaining" or "Permanently destroyed") */}
             <p className="text-sm text-amber-500 mt-4 text-center font-bold">
               {readMessage || "Data securely processed by AWS."}
             </p>
